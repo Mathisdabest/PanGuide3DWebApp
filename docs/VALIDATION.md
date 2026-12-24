@@ -41,3 +41,11 @@ Warnings observed: Python 3.9's LibreSSL/urllib3 support warning and library dep
 ## Segmentation confidence — 2026-10-22
 
 All 14 automated tests passed, including exact per-region means, voxel-weighted overall scoring, missing-probability and no-prediction behavior, and invalid input rejection. A new genuine MSD_pancreas_045 run completed on Apple MPS in 109.837 seconds. Original-grid candidate regions have 2,296 and 174 voxels; their mean sigmoid outputs are approximately 91.8% and 82.9%, with a voxel-weighted overall score of 91.2%. These are uncalibrated model scores, not cancer probabilities or accuracy measurements. Cached scores are from that same completed model run as the saved masks. The full probability map is used transiently and only region summary arrays are retained. Browser verification is saved in deliverables/confidence-verification.json when complete.
+
+## Viewer and runtime updates — 2026-12-23
+
+48 automated tests passed. New coverage includes exact PNG export pixels, export failure cleanup, viewer defaults and camera reset, session mesh caching, postprocessing metadata and legacy caches, NIfTI/DICOM preview without model preprocessing, stage-specific failures, IP rate limits, local lazy model initialization, and region navigation with focus inside a connected component.
+
+Local HTTP workflow checks loaded the recorded MSD result, selected its second region, updated all three views, and downloaded a valid PDF and PNGs matching the displayed images exactly. An actual bundled public NIfTI upload and preview succeeded. A malformed upload produced an upload-stage error and restored the controls. These checks invoked the configured Gradio callbacks over localhost; they were not a new browser automation run.
+
+A separate process opened the recorded demo with a deliberately missing checkpoint. Live model setup returned the expected error; after correcting the path, the actual verified checkpoint loaded on CPU and subsequent calls reused it. No new model inference or GPU request was made. The ZeroGPU startup-failure branch was unit-tested with mocked loading; these changes have not been redeployed or validated on hosted ZeroGPU.

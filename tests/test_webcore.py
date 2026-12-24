@@ -132,3 +132,117 @@ def test_confidence_uses_actual_voxel_probabilities():
     with pytest.raises(ValueError):confidence_summary(mask,prob[:2])
     prob[0,0,0]=float('nan')
     with pytest.raises(ValueError):confidence_summary(mask,prob)
+
+
+def test_mesh_cache_reuses_geometry_and_preserves_toggle_behavior(monkeypatch):
+    import webcore
+    data = dataset()
+    cache = {}
+    original = webcore.marching_cubes
+    calls = []
+    def counted(*args, **kwargs):
+        calls.append(1)
+        return original(*args, **kwargs)
+    monkeypatch.setattr(webcore, 'marching_cubes', counted)
+    initial = mesh(data, geometry_cache=cache, camera_revision='same-camera')
+    initial_calls = len(calls)
+    changed = mesh(data, opacity=.2, geometry_cache=cache, camera_revision='same-camera')
+    assert initial_calls > 0 and len(calls) == initial_calls
+    assert changed.data[0].opacity == .2
+    assert changed.layout.uirevision == initial.layout.uirevision
+    assert list(changed.data[0].x) == list(initial.data[0].x)
+    pancreas_only = mesh(data, show_tumor=False, geometry_cache=cache)
+    assert len(calls) == initial_calls + 1
+    calls_after_toggle = len(calls)
+    assert pancreas_only.data[0].name == 'Predicted pancreas'
+    restored = mesh(data, geometry_cache=cache)
+    assert len(calls) == calls_after_toggle
+    assert [trace.to_plotly_json() for trace in restored.data] == [trace.to_plotly_json() for trace in initial.data]
+    assert len(mesh(data, show_pan=False, show_tumor=False, geometry_cache=cache).data) == 0
+
+
+@pytest.mark.parametrize('raw_count,suppressed', [(0, False), (1, True), (100, True), (101, False)])
+def test_size_filter_provenance_survives_restoration_and_cache(monkeypatch, tmp_path, raw_count, suppressed):
+    import importlib
+    from types import SimpleNamespace
+    import torch
+    from panguide3d.preprocess import Volume
+    from webcore import data_from
+    module = importlib.import_module('panguide3d.predict')
+    logits = torch.full((1, 2, 5, 5, 5), -4.)
+    logits[:, 0] = 4.
+    logits[0, 1].reshape(-1)[:raw_count] = 4.
+    monkeypatch.setattr(module, '_sliding_window', lambda *args: logits)
+    spacing = (1.5, 1.5, 1.5)
+    direction = (1,0,0,0,1,0,0,0,1)
+    volume = Volume(np.zeros((5,5,5), dtype=np.float32), spacing, (0,0,0), direction, spacing, (5,5,5))
+    prediction = module.predict(SimpleNamespace(eval=lambda: None), volume, device='cpu')
+    assert prediction.tumor_suppressed is suppressed
+    assert prediction.tumor_voxels_before_filter == raw_count
+    assert int(prediction.tumor_mask.sum()) == (0 if suppressed else raw_count)
+    original = sitk.GetImageFromArray(np.zeros((5,5,5), dtype=np.float32))
+    original.SetSpacing(spacing)
+    data = data_from(original, volume, prediction, 0)
+    path = tmp_path / 'result.npz'
+    np.savez_compressed(path, **data)
+    with np.load(path, allow_pickle=False) as archive:
+        saved = {key: archive[key] for key in archive.files}
+    assert bool(saved['tumor_suppressed']) is suppressed
+    assert int(saved['tumor_voxels_before_filter']) == raw_count
+    assert float(saved['threshold']) == .5
+    assert int(saved['min_tumor_voxels']) == 100
+    text = report_text(saved)
+    if suppressed:
+        assert f'{raw_count:,} model-grid voxels' in text
+        assert 'removed by the whole-mask size filter' in text
+        assert 'No tumor region was segmented by the model' not in text
+    elif raw_count == 0:
+        assert 'No above-threshold tumor voxels were predicted' in text
+    else:
+        assert 'The size filter did not remove' in text
+
+
+def test_legacy_results_do_not_invent_suppression_metadata():
+    assert 'Suppression status was not retained' in report_text(dataset())
+
+
+def test_region_focus_is_inside_the_largest_component():
+    from webcore import tumor_regions
+    data = dataset()
+    data['tumor'][:] = 0
+    # A connected square ring has an empty centroid.
+    data['tumor'][2, 2:7, 2] = 1
+    data['tumor'][2, 2:7, 6] = 1
+    data['tumor'][2, 2, 2:7] = 1
+    data['tumor'][2, 6, 2:7] = 1
+    data['tumor'][8:10, 10:12, 14:16] = 1
+    regions = tumor_regions(data)
+    assert [region['voxels'] for region in regions] == [16, 8]
+    assert regions[0]['volume_cm3'] == pytest.approx(.096)
+    assert regions[0]['center'][0] == 2
+    assert data['tumor'][regions[0]['center']] == 1
+    assert data['tumor'][regions[1]['center']] == 1
+
+
+def test_dicom_preview_skips_preprocessing_and_temporary_nifti(monkeypatch, tmp_path):
+    import webcore
+    files = [make_dicom(tmp_path, index) for index in (2, 0, 1)]
+    path = tmp_path / 'ct.zip'
+    with zipfile.ZipFile(path, 'w') as archive:
+        for file in files:
+            archive.write(file, arcname=file.name)
+    def unexpected(*args, **kwargs):
+        pytest.fail('DICOM preview must not preprocess or write a NIfTI')
+    monkeypatch.setattr(webcore, 'preprocess', unexpected)
+    monkeypatch.setattr(sitk, 'WriteImage', unexpected)
+    original, volume = load_upload(path, prepare_model=False)
+    assert volume is None
+    assert original.GetSpacing() == (2, 1, 3)
+    assert np.allclose(sitk.GetArrayFromImage(original)[:, 0, 0], [-1000, -998, -996])
+
+
+def test_preview_keeps_upload_validation(tmp_path):
+    path = tmp_path / 'invalid.nii.gz'
+    sitk.WriteImage(sitk.GetImageFromArray(np.ones((8,8,8), dtype=np.float32)), str(path))
+    with pytest.raises(ValueError, match='CT intensity'):
+        load_upload(path, prepare_model=False)

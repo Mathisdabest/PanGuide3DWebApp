@@ -23,6 +23,9 @@ metrics=dict(case=case,device=DEVICE,inference_seconds=elapsed,gpu_peak_bytes=pe
     output_shape=list(data['tumor'].shape),tumor_voxels=int(data['tumor'].sum()),
     pancreas_voxels=int(data['pan'].sum()),
     tumor_confidence_means=data['tumor_confidence_means'].tolist(),
-    tumor_confidence_voxels=data['tumor_confidence_voxels'].tolist(),checkpoint_sha256='917acfa357740361e8d25bbe4287c4e861e67d685ad95ff745b82a41f154a1b0')
+    tumor_confidence_voxels=data['tumor_confidence_voxels'].tolist(),
+    threshold=data['threshold'],tumor_suppressed=data['tumor_suppressed'],
+    min_tumor_voxels=data['min_tumor_voxels'],tumor_voxels_before_filter=data['tumor_voxels_before_filter'],
+    checkpoint_sha256='917acfa357740361e8d25bbe4287c4e861e67d685ad95ff745b82a41f154a1b0')
 (cache/f'{case}.json').write_text(json.dumps(metrics,indent=2))
 print(json.dumps(metrics,indent=2),flush=True)

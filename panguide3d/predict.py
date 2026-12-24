@@ -30,12 +30,14 @@ class Prediction:
     """Model output for one scan, all arrays shaped (Z, Y, X)."""
 
     pancreas_mask: np.ndarray      # uint8
-    tumor_mask: np.ndarray         # uint8, after the small-component filter
+    tumor_mask: np.ndarray         # uint8, after the whole-mask size filter
     pancreas_prob: np.ndarray      # float32 in [0, 1]
     tumor_prob: np.ndarray         # float32 in [0, 1]
     spacing: tuple
     threshold: float = DEFAULT_THRESHOLD
     tumor_suppressed: bool = False  # a positive blob was dropped as too small
+    min_tumor_voxels: int = MIN_TUMOR_VOXELS
+    tumor_voxels_before_filter: int | None = None
 
     @property
     def voxel_volume_mm3(self) -> float:
@@ -133,8 +135,9 @@ def predict(
     pancreas_mask = (pancreas_prob >= threshold).astype(np.uint8)
     tumor_mask = (tumor_prob >= threshold).astype(np.uint8)
 
+    tumor_voxels_before_filter = int(tumor_mask.sum())
     suppressed = False
-    if 0 < tumor_mask.sum() <= int(min_tumor_voxels):
+    if 0 < tumor_voxels_before_filter <= int(min_tumor_voxels):
         tumor_mask[:] = 0
         suppressed = True
 
@@ -146,4 +149,6 @@ def predict(
         spacing=volume.spacing,
         threshold=threshold,
         tumor_suppressed=suppressed,
+        min_tumor_voxels=int(min_tumor_voxels),
+        tumor_voxels_before_filter=tumor_voxels_before_filter,
     )

@@ -34,7 +34,7 @@ def validate_image(image):
     if np.prod(np.asarray(image.GetSize()) * spacing / 1.5) > MAX_VOXELS:
         raise ValueError('Resampled volume would exceed memory limits.')
 
-def load_upload(path):
+def load_upload(path, *, prepare_model=True):
     path = Path(path)
     if path.stat().st_size > MAX_BYTES:
         raise ValueError('Maximum upload size is 256 MB.')
@@ -54,7 +54,8 @@ def load_upload(path):
                     files.append(target)
             image = dicom_image(files)
             clean = Path(tmp) / 'scan.nii.gz'
-            sitk.WriteImage(image, str(clean))
+            if prepare_model:
+                sitk.WriteImage(image, str(clean))
         elif path.name.lower().endswith(('.nii', '.nii.gz')):
             reader = sitk.ImageFileReader(); reader.SetFileName(str(path)); reader.ReadImageInformation()
             if reader.GetDimension()!=3 or np.prod(reader.GetSize()) > MAX_VOXELS:
@@ -72,6 +73,8 @@ def load_upload(path):
         else:
             raise ValueError('Upload .nii, .nii.gz, or a ZIP containing one CT DICOM series.')
         validate_image(image)
+        if not prepare_model:
+            return image, None
         volume = preprocess(clean, case_id='research-scan')
         volume.meta = {}
         return image, volume
@@ -127,6 +130,31 @@ def statistics(pan, tumor, spacing):
         tumor_inside_pancreas_percent=100*intersection/max(1,int(tumor.sum())),
         pancreas_intersected_percent=100*intersection/max(1,int(pan.sum())))
 
+
+def tumor_regions(data):
+    """Describe six-connected regions, largest first, with an in-mask focus."""
+    mask = np.asarray(data['tumor'], dtype=bool)
+    if not mask.any():
+        return []
+    labels, _ = ndimage.label(mask)
+    counts = np.bincount(labels.ravel())[1:]
+    boxes = ndimage.find_objects(labels)
+    order = np.argsort(-counts, kind='stable')
+    spacing_zyx = np.asarray(data['spacing'])[::-1]
+    voxel_cm3 = float(np.prod(data['spacing'])) / 1000
+    regions = []
+    for rank, index in enumerate(order, start=1):
+        box = boxes[index]
+        coordinates = np.argwhere(labels[box] == index + 1)
+        distances = (coordinates - coordinates.mean(axis=0)) * spacing_zyx
+        closest = coordinates[np.argmin(np.sum(distances**2, axis=1))]
+        center = closest + np.asarray([part.start for part in box])
+        regions.append(dict(id=str(rank), voxels=int(counts[index]),
+                            volume_cm3=float(counts[index]) * voxel_cm3,
+                            center=tuple(int(value) for value in center)))
+    return regions
+
+
 def confidence_summary(mask, probabilities):
     """Mean actual sigmoid output in each six-connected original-grid region."""
     mask=np.asarray(mask,dtype=bool); probabilities=np.asarray(probabilities)
@@ -146,6 +174,8 @@ def confidence_text(data):
     title='### Tumor segmentation confidence'
     note='Uncalibrated model score; not the probability that the region is cancerous. High scores can still be wrong.'
     if not np.any(data['tumor']):
+        if data.get('tumor_suppressed', False):
+            return title+'\nNot applicable: the small predicted tumor mask was removed by postprocessing. This does not rule out cancer.\n\n'+note
         return title+'\nNot applicable: no tumor region was segmented. This does not rule out cancer.\n\n'+note
     if 'tumor_confidence_means' not in data or 'tumor_confidence_voxels' not in data:
         return title+'\nUnavailable for this saved result: voxel probabilities were not retained. Run Live Inference to compute the score.\n\n'+note
@@ -191,9 +221,35 @@ Source: https://arxiv.org/html/2604.20981v1 (Table 2; Figure 9).
 """
 
 
+def postprocessing_text(data):
+    title = '### Prediction postprocessing'
+    if 'tumor_suppressed' not in data:
+        return title+'\nSuppression status was not retained for this saved result.'
+    details = []
+    if 'threshold' in data:
+        details.append(f"Segmentation threshold: {float(data['threshold']):g}.")
+    if 'min_tumor_voxels' in data:
+        details.append(
+            f"The whole tumor mask is removed when its total size is 1–{int(data['min_tumor_voxels']):,} "
+            'voxels on the model grid; this is not a per-region filter.'
+        )
+    count = data.get('tumor_voxels_before_filter')
+    if data['tumor_suppressed']:
+        size = f" ({int(count):,} model-grid voxels)" if count is not None else ''
+        details.append(f'The predicted tumor mask{size} was removed by the whole-mask size filter. No tumor overlay is displayed.')
+    elif count is not None and int(count) == 0:
+        details.append('No above-threshold tumor voxels were predicted; no mask was removed by the size filter.')
+    else:
+        details.append('The size filter did not remove the predicted tumor mask.')
+    return title+'\n'+' '.join(details)
+
+
 def findings_summary(data):
     s=statistics(data['pan'],data['tumor'],data['spacing'])
     if not s['tumor_cm3']:
+        if data.get('tumor_suppressed', False):
+            return ('A small candidate tumor mask was predicted, then removed by the whole-mask size filter. '
+                'No tumor overlay remains. This does not establish the absence of pancreatic cancer.')
         return 'No tumor region was segmented by the model in this scan. This does not establish the absence of pancreatic cancer.'
     if not s['pancreas_cm3']:
         return 'Candidate tumor voxels were predicted, but no pancreas was segmented. Anatomical localization is unreliable and requires expert review.'
@@ -227,6 +283,8 @@ def report_text(data):
 
 **Geometric intersection** · {s['intersection_cm3']:.2f} cm³ · {s['tumor_inside_pancreas_percent']:.1f}% of tumor mask inside pancreas mask · {s['pancreas_intersected_percent']:.1f}% of pancreas mask intersected. Mathematical overlap is not evidence of malignancy.
 
+{postprocessing_text(data)}
+
 {confidence_text(data)}
 
 ### Scan-specific explanation
@@ -243,11 +301,12 @@ def slices(data, z, y, x, width, level, opacity, show_pan, show_tumor):
         idx=min(data['ct'].shape[axis]-1,max(0,int(position)))
         gray=np.clip((np.take(data['ct'],idx,axis=axis)-level+width/2)/width,0,1)
         rgb=np.repeat(gray[...,None],3,axis=-1)
-        for key, enabled, color in [('pan',show_pan,[.1,.9,.65]),('tumor',show_tumor,[1,.3,.16])]:
-            mask=np.take(data[key],idx,axis=axis).astype(bool)
+        pan_slice=np.take(data['pan'],idx,axis=axis).astype(bool)
+        tumor_slice=np.take(data['tumor'],idx,axis=axis).astype(bool)
+        for mask, enabled, color in [(pan_slice,show_pan,[.1,.9,.65]),(tumor_slice,show_tumor,[1,.3,.16])]:
             if enabled: rgb[mask]=rgb[mask]*(1-opacity)+np.array(color)*opacity
         if show_pan and show_tumor:
-            overlap=np.take(data['pan'].astype(bool) & data['tumor'].astype(bool),idx,axis=axis)
+            overlap=pan_slice & tumor_slice
             rgb[overlap]=rgb[overlap]*(1-opacity)+np.array([.95,.25,.9])*opacity
         intersection=np.delete([int(z),int(y),int(x)],axis)
         row=min(rgb.shape[0]-1,max(0,intersection[0])); col=min(rgb.shape[1]-1,max(0,intersection[1]))
@@ -268,26 +327,48 @@ def slices(data, z, y, x, width, level, opacity, show_pan, show_tumor):
         images.append(image)
     return images
 
-def mesh(data, opacity=.55, show_pan=True, show_tumor=True):
+def _surface_geometry(mask, data):
+    if not mask.any():
+        return None
+    # Pad to close surfaces touching volume boundaries. Coordinates in LPS mm.
+    coords=np.argwhere(mask); low=coords.min(axis=0); high=coords.max(axis=0)+1
+    cropped=mask[tuple(slice(int(a),int(b)) for a,b in zip(low,high))]
+    vertices,faces,_,_=marching_cubes(np.pad(cropped,1),.5,spacing=data['spacing'][::-1],step_size=1)
+    xyz=vertices[:,::-1]+(low[::-1]-1)*np.asarray(data['spacing'])
+    xyz=np.einsum('ij,kj->ik',xyz,np.asarray(data['direction']).reshape(3,3))+data['origin']
+    if not np.isfinite(xyz).all(): raise ValueError('Nonfinite mesh geometry')
+    return dict(x=xyz[:,0].tolist(),y=xyz[:,1].tolist(),z=xyz[:,2].tolist(),
+        i=faces[:,0].tolist(),j=faces[:,1].tolist(),k=faces[:,2].tolist())
+
+
+def mesh(data, opacity=.55, show_pan=True, show_tumor=True, geometry_cache=None, camera_revision=None):
+    """Reuse surfaces in a caller-owned cache belonging to one result/session."""
     fig=go.Figure()
+    cache = {} if geometry_cache is None else geometry_cache
     if data and data.get('inferred',True):
-        for key,color,name,enabled in [('pan','#27d7a2','Predicted pancreas',show_pan),('tumor','#ff613d','Predicted tumor',show_tumor),('overlap','#f340df','Mask intersection (not diagnostic)',show_pan and show_tumor)]:
-            intersection=data['pan'].astype(bool) & data['tumor'].astype(bool)
-            mask=intersection if key=='overlap' else data[key].astype(bool)
-            # Partition visible categories to avoid coincident tumor/intersection surfaces.
-            if show_pan and show_tumor and key!='overlap':
-                mask=mask & ~intersection
-                name='Pancreas-only mask' if key=='pan' else 'Tumor-only mask'
-            if not mask.any() or not enabled: continue
-            # Pad to close surfaces touching volume boundaries. Coordinates in original LPS mm.
-            coords=np.argwhere(mask); low=coords.min(axis=0); high=coords.max(axis=0)+1
-            cropped=mask[tuple(slice(int(a),int(b)) for a,b in zip(low,high))]
-            vertices,faces,_,_=marching_cubes(np.pad(cropped,1),.5,spacing=data['spacing'][::-1],step_size=1)
-            xyz=vertices[:,::-1]+(low[::-1]-1)*np.asarray(data['spacing'])
-            xyz=np.einsum('ij,kj->ik',xyz,np.asarray(data['direction']).reshape(3,3))+data['origin']
-            if not np.isfinite(xyz).all(): raise ValueError('Nonfinite mesh geometry')
-            fig.add_trace(go.Mesh3d(x=xyz[:,0].tolist(),y=xyz[:,1].tolist(),z=xyz[:,2].tolist(),i=faces[:,0].tolist(),j=faces[:,1].tolist(),k=faces[:,2].tolist(),color=color,name=name,opacity=opacity if key=='pan' else (.65 if key=='tumor' else 1),showlegend=True))
-    fig.update_layout(template='plotly_dark',paper_bgcolor='#101e30',margin=dict(l=0,r=0,t=20,b=0),height=530,autosize=True,scene=dict(aspectmode='data',xaxis_title='L (mm)',yaxis_title='P (mm)',zaxis_title='S (mm)',camera=dict(eye=dict(x=.15,y=-2,z=.8))))
+        if show_pan and show_tumor:
+            surfaces=[('pan_only','#27d7a2','Pancreas-only mask',opacity),
+                ('tumor_only','#ff613d','Tumor-only mask',.65),
+                ('overlap','#f340df','Mask intersection (not diagnostic)',1)]
+        elif show_pan:
+            surfaces=[('pan','#27d7a2','Predicted pancreas',opacity)]
+        elif show_tumor:
+            surfaces=[('tumor','#ff613d','Predicted tumor',.65)]
+        else:
+            surfaces=[]
+        intersection=None
+        for key,color,name,surface_opacity in surfaces:
+            if key not in cache:
+                if key in ('pan','tumor'):
+                    mask=data[key].astype(bool)
+                else:
+                    if intersection is None:
+                        intersection=data['pan'].astype(bool) & data['tumor'].astype(bool)
+                    mask=intersection if key=='overlap' else data['pan' if key=='pan_only' else 'tumor'].astype(bool) & ~intersection
+                cache[key]=_surface_geometry(mask,data)
+            if cache[key] is not None:
+                fig.add_trace(go.Mesh3d(**cache[key],color=color,name=name,opacity=surface_opacity,showlegend=True))
+    fig.update_layout(template='plotly_dark',paper_bgcolor='#101e30',margin=dict(l=0,r=0,t=20,b=0),height=530,autosize=True,uirevision=camera_revision,scene=dict(aspectmode='data',xaxis_title='L (mm)',yaxis_title='P (mm)',zaxis_title='S (mm)',camera=dict(eye=dict(x=.15,y=-2,z=.8))))
     return fig
 
 def export_pdf(data, images, directory):
@@ -327,8 +408,12 @@ def data_from(original, volume, pred, elapsed):
     probability=sitk.Resample(probability,original,sitk.Transform(),sitk.sitkLinear,0,sitk.sitkFloat32)
     probability=sitk.DICOMOrient(probability,'LPS')
     scores=confidence_summary(sitk.GetArrayFromImage(tumor),sitk.GetArrayViewFromImage(probability))
+    processing=dict(threshold=float(pred.threshold),tumor_suppressed=bool(pred.tumor_suppressed),
+        min_tumor_voxels=int(pred.min_tumor_voxels))
+    if pred.tumor_voxels_before_filter is not None:
+        processing['tumor_voxels_before_filter']=int(pred.tumor_voxels_before_filter)
     return dict(ct=sitk.GetArrayFromImage(display).astype(np.float32),
         pan=sitk.GetArrayFromImage(pan),tumor=sitk.GetArrayFromImage(tumor),
         spacing=display.GetSpacing(),origin=display.GetOrigin(),direction=display.GetDirection(),
         original_size=original.GetSize(),original_spacing=original.GetSpacing(),
-        provenance='Live inference • actual trained checkpoint',elapsed=elapsed,**scores)
+        provenance='Live inference • actual trained checkpoint',elapsed=elapsed,**scores,**processing)
